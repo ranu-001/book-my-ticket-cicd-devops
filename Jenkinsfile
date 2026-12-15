@@ -1,3 +1,4 @@
+
 pipeline {
 
     agent any
@@ -14,6 +15,12 @@ pipeline {
         maven 'maven'
     }
 
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
     environment {
         APP_NAME = "book-my-ticket"
         DOCKER_IMAGE = "ranjitavaddebail/book-my-ticket"
@@ -22,10 +29,6 @@ pipeline {
     stages {
 
         stage('Checkout Code') {
-
-            when {
-                expression { params.ACTION == 'DEPLOY' }
-            }
 
             steps {
                 echo "Pulling latest code from GitHub..."
@@ -41,6 +44,7 @@ pipeline {
 
             steps {
                 echo "Building Book My Ticket Application..."
+
                 sh 'mvn clean package -DskipTests'
             }
         }
@@ -53,8 +57,9 @@ pipeline {
 
             steps {
                 echo "Building Docker Image..."
+
                 sh '''
-                docker build -t $DOCKER_IMAGE:latest .
+                    docker build -t "$DOCKER_IMAGE:latest" .
                 '''
             }
         }
@@ -78,8 +83,12 @@ pipeline {
                 ]) {
 
                     sh '''
-                    echo $DOCKER_PASSWORD | docker login -u $DOCKER_USERNAME --password-stdin
-                    docker push $DOCKER_IMAGE:latest
+                        set +x
+
+                        printf '%s' "$DOCKER_PASSWORD" | \
+                        docker login -u "$DOCKER_USERNAME" --password-stdin
+
+                        docker push "$DOCKER_IMAGE:latest"
                     '''
                 }
             }
@@ -92,11 +101,65 @@ pipeline {
             }
 
             steps {
+
                 echo "Deploying Book My Ticket using Docker Compose..."
 
+                withCredentials([
+                    string(
+                        credentialsId: 'cloudinary-url',
+                        variable: 'CLOUDINARY_URL'
+                    )
+                ]) {
+
+                    sh '''
+                        set +x
+
+                        case "$CLOUDINARY_URL" in
+                            cloudinary://*)
+                                echo "Cloudinary URL scheme is valid."
+                                ;;
+                            *)
+                                echo "Invalid Cloudinary configuration."
+                                exit 1
+                                ;;
+                        esac
+
+                        docker compose down
+                        docker compose up --build -d
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+
+            when {
+                expression { params.ACTION == 'DEPLOY' }
+            }
+
+            steps {
+
+                echo "Checking application availability..."
+
                 sh '''
-                docker compose down || true
-                docker compose up --build -d
+                    for attempt in $(seq 1 30); do
+
+                        if curl --fail --silent --output /dev/null \
+                            --max-time 5 http://localhost:8085/; then
+
+                            echo "Application is responding successfully."
+                            exit 0
+
+                        fi
+
+                        echo "Waiting for application startup..."
+                        sleep 5
+
+                    done
+
+                    echo "Application health verification failed."
+                    docker compose ps -a
+                    exit 1
                 '''
             }
         }
@@ -112,8 +175,7 @@ pipeline {
                 echo "Stopping and Removing Application..."
 
                 sh '''
-                docker compose down
-                docker image prune -af
+                    docker compose down
                 '''
             }
         }
