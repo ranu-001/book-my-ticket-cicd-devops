@@ -79,9 +79,12 @@ public class UserServiceImpl implements UserService {
 	private final QrHelper qrHelper;
 
 	/* ---------- Razorpay Credentials ---------- */
-	private static final String RAZORPAY_KEY = "rzp_test_RaPsJq0rZSFWD1";
-	private static final String RAZORPAY_SECRET = "ZO0swacFGMgyE71JVvGuBOFP";
+	@Value("${razorpay.key}")
+    private String RAZORPAY_KEY;
 
+    @Value("${razorpay.secret}")
+    private String RAZORPAY_SECRET;
+	
 	@Override
 	public String register(UserDto userDto, BindingResult result, RedirectAttributes attributes) {
 
