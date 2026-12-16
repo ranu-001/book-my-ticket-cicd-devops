@@ -4,6 +4,7 @@ pipeline {
     agent any
 
     tools {
+        jdk 'jdk21'
         maven 'maven'
     }
 
@@ -14,20 +15,41 @@ pipeline {
     }
 
     environment {
+
         APP_NAME = "book-my-ticket"
         DOCKER_IMAGE = "ranjitavaddebail/book-my-ticket"
 
         SONAR_SERVER = "SonarQube"
         SONAR_PROJECT_KEY = "book-my-ticket"
-
-        SONAR_ANALYSIS_OK = "false"
-        SONAR_GATE_READY = "false"
     }
 
     stages {
 
         // ========================================
-        // 1. CHECKOUT SOURCE CODE
+        // 1. VERIFY BUILD ENVIRONMENT
+        // ========================================
+
+        stage('Verify Build Environment') {
+
+            steps {
+
+                echo "Checking Java and Maven versions..."
+
+                sh '''
+                    set -eu
+
+                    hostname
+                    whoami
+
+                    java -version
+                    javac -version
+                    mvn -version
+                '''
+            }
+        }
+
+        // ========================================
+        // 2. CHECKOUT SOURCE CODE
         // ========================================
 
         stage('Checkout Code') {
@@ -37,11 +59,20 @@ pipeline {
                 echo "Pulling latest code from GitHub..."
 
                 checkout scm
+
+                script {
+                    env.SONAR_ANALYSIS_OK = 'false'
+                    env.SONAR_GATE_READY = 'false'
+                }
+
+                dir('sonar-reports') {
+                    deleteDir()
+                }
             }
         }
 
         // ========================================
-        // 2. MAVEN BUILD
+        // 3. BUILD APPLICATION
         // ========================================
 
         stage('Build JAR') {
@@ -50,12 +81,14 @@ pipeline {
 
                 echo "Building Book My Ticket Application..."
 
-                sh 'mvn clean package -DskipTests'
+                sh '''
+                    mvn -B -ntp clean package -DskipTests
+                '''
             }
         }
 
         // ========================================
-        // 3. SONARQUBE CODE ANALYSIS
+        // 4. SONARQUBE ANALYSIS
         // ========================================
 
         stage('SonarQube Analysis') {
@@ -73,9 +106,11 @@ pipeline {
                     withSonarQubeEnv("${SONAR_SERVER}") {
 
                         sh '''
-                            mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
+                            mvn -B -ntp \
+                                org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
                                 -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
-                                -Dsonar.projectName="$APP_NAME"
+                                -Dsonar.projectName="$APP_NAME" \
+                                -Dsonar.qualitygate.wait=false
                         '''
                     }
 
@@ -87,7 +122,7 @@ pipeline {
         }
 
         // ========================================
-        // 4. NON-BLOCKING QUALITY GATE
+        // 5. NON-BLOCKING QUALITY GATE
         // ========================================
 
         stage('Quality Gate') {
@@ -104,32 +139,47 @@ pipeline {
 
                 catchError(
                     buildResult: 'UNSTABLE',
-                    stageResult: 'UNSTABLE'
+                    stageResult: 'UNSTABLE',
+                    catchInterruptions: false
                 ) {
 
-                    timeout(time: 10, unit: 'MINUTES') {
+                    script {
 
-                        script {
+                        def qg
 
-                            def qg = waitForQualityGate(
-                                abortPipeline: false,
-                                webhookSecretId: 'sonarqube-webhook-secret'
-                            )
+                        try {
 
-                            echo "SonarQube Quality Gate Status: ${qg.status}"
+                            timeout(time: 10, unit: 'MINUTES') {
 
-                            if (qg.status == 'OK') {
-
-                                echo "Quality Gate passed."
-
-                            } else {
-
-                                echo "Quality Gate did not pass."
-                                echo "Code quality issues will be included in reports."
-                                echo "Continuing pipeline in report-only mode."
+                                qg = waitForQualityGate(
+                                    abortPipeline: false,
+                                    webhookSecretId: 'sonarqube-webhook-secret'
+                                )
                             }
 
-                            env.SONAR_GATE_READY = 'true'
+                        } catch (
+                            org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e
+                        ) {
+
+                            if (e.isActualInterruption()) {
+                                throw e
+                            }
+
+                            error("Quality Gate waiting timed out.")
+                        }
+
+                        echo "Quality Gate Status: ${qg.status}"
+
+                        env.SONAR_GATE_READY = 'true'
+
+                        if (qg.status == 'OK') {
+
+                            echo "Quality Gate passed."
+
+                        } else {
+
+                            echo "Quality Gate did not pass."
+                            echo "Continuing in report-only mode."
                         }
                     }
                 }
@@ -137,7 +187,7 @@ pipeline {
         }
 
         // ========================================
-        // 5. GENERATE SONARQUBE JSON REPORTS
+        // 6. GENERATE SONARQUBE JSON REPORTS
         // ========================================
 
         stage('Generate SonarQube Reports') {
@@ -162,11 +212,10 @@ pipeline {
 
                         dir('sonar-reports') {
 
-                            deleteDir()
-
                             sh '''
                                 set +x
                                 set -eu
+                                umask 077
 
                                 fetch_report() {
 
@@ -175,15 +224,19 @@ pipeline {
 
                                     shift 2
 
-                                    curl --fail --silent --show-error \
+                                    if curl --fail --silent --show-error \
                                         --connect-timeout 10 \
                                         --max-time 60 \
                                         -H "Authorization: Bearer $SONAR_AUTH_TOKEN" \
                                         --get "$SONAR_HOST_URL$endpoint" \
                                         "$@" \
                                         -o "$output.tmp"
-
-                                    mv "$output.tmp" "$output"
+                                    then
+                                        mv "$output.tmp" "$output"
+                                    else
+                                        echo "Unable to generate $output"
+                                        return 1
+                                    fi
                                 }
 
                                 report_failed=0
@@ -223,14 +276,12 @@ pipeline {
                                     --data-urlencode "ps=500" \
                                     || report_failed=1
 
-                                echo "Available SonarQube reports:"
+                                echo "Available reports:"
 
                                 ls -lh
 
                                 if [ "$report_failed" -ne 0 ]; then
-
-                                    echo "One or more reports could not be downloaded."
-
+                                    echo "One or more reports could not be generated."
                                     exit 1
                                 fi
 
@@ -255,7 +306,7 @@ pipeline {
         }
 
         // ========================================
-        // 6. DOCKER IMAGE BUILD
+        // 7. DOCKER IMAGE BUILD
         // ========================================
 
         stage('Docker Build') {
@@ -271,7 +322,7 @@ pipeline {
         }
 
         // ========================================
-        // 7. DOCKER LOGIN AND PUSH
+        // 8. DOCKER LOGIN AND PUSH
         // ========================================
 
         stage('Docker Login & Push') {
@@ -281,16 +332,19 @@ pipeline {
                 echo "Pushing Docker Image to Docker Hub..."
 
                 withCredentials([
+
                     usernamePassword(
                         credentialsId: 'docker-credentials',
                         usernameVariable: 'DOCKER_USERNAME',
                         passwordVariable: 'DOCKER_PASSWORD'
                     )
+
                 ]) {
 
                     sh '''
                         set +x
                         set -eu
+                        umask 077
 
                         export DOCKER_CONFIG="$(mktemp -d)"
 
@@ -315,7 +369,7 @@ pipeline {
         }
 
         // ========================================
-        // 8. APPLICATION DEPLOYMENT
+        // 9. DEPLOY APPLICATION
         // ========================================
 
         stage('Deploy Application') {
@@ -393,7 +447,7 @@ pipeline {
         }
 
         // ========================================
-        // 9. APPLICATION HEALTH VERIFICATION
+        // 10. VERIFY APPLICATION
         // ========================================
 
         stage('Verify Deployment') {
@@ -448,14 +502,14 @@ pipeline {
 
             echo "Pipeline completed with SonarQube operational warnings."
 
-            echo "Check analysis logs and available reports."
+            echo "Check SonarQube logs and available reports."
         }
 
         failure {
 
-            echo "Book My Ticket CI/CD Pipeline failed."
+            echo "Pipeline failed due to a build or deployment error."
 
-            echo "Check build or deployment stage logs."
+            echo "Check the Jenkins console output."
         }
 
         aborted {
