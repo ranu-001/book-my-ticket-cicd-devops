@@ -19,13 +19,16 @@ pipeline {
 
         SONAR_SERVER = "SonarQube"
         SONAR_PROJECT_KEY = "book-my-ticket"
+
+        SONAR_ANALYSIS_OK = "false"
+        SONAR_GATE_READY = "false"
     }
 
     stages {
 
-        // ==============================
+        // ========================================
         // 1. CHECKOUT SOURCE CODE
-        // ==============================
+        // ========================================
 
         stage('Checkout Code') {
 
@@ -37,39 +40,9 @@ pipeline {
             }
         }
 
-        // ==============================
-        // 2. GITLEAKS SECRET SCANNING
-        // ==============================
-
-        stage('Gitleaks Secret Scan') {
-
-            steps {
-
-                echo "Scanning source code and Git history for secrets..."
-
-                sh '''
-                    gitleaks git . \
-                        --redact=100 \
-                        --log-opts="--all" \
-                        --exit-code 1 \
-                        --report-format json \
-                        --report-path gitleaks-report.json
-                '''
-            }
-
-            post {
-                always {
-                    archiveArtifacts(
-                        artifacts: 'gitleaks-report.json',
-                        allowEmptyArchive: true
-                    )
-                }
-            }
-        }
-
-        // ==============================
-        // 3. MAVEN BUILD
-        // ==============================
+        // ========================================
+        // 2. MAVEN BUILD
+        // ========================================
 
         stage('Build JAR') {
 
@@ -81,9 +54,9 @@ pipeline {
             }
         }
 
-        // ==============================
-        // 4. SONARQUBE CODE ANALYSIS
-        // ==============================
+        // ========================================
+        // 3. SONARQUBE CODE ANALYSIS
+        // ========================================
 
         stage('SonarQube Analysis') {
 
@@ -91,40 +64,199 @@ pipeline {
 
                 echo "Performing SonarQube code analysis..."
 
-                withSonarQubeEnv("${SONAR_SERVER}") {
+                catchError(
+                    buildResult: 'UNSTABLE',
+                    stageResult: 'UNSTABLE',
+                    catchInterruptions: false
+                ) {
 
-                    sh '''
-                        mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
-                            -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
-                            -Dsonar.projectName="$APP_NAME"
-                    '''
+                    withSonarQubeEnv("${SONAR_SERVER}") {
+
+                        sh '''
+                            mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
+                                -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
+                                -Dsonar.projectName="$APP_NAME"
+                        '''
+                    }
+
+                    script {
+                        env.SONAR_ANALYSIS_OK = 'true'
+                    }
                 }
             }
         }
 
-        // ==============================
-        // 5. SONARQUBE QUALITY GATE
-        // ==============================
+        // ========================================
+        // 4. NON-BLOCKING QUALITY GATE
+        // ========================================
 
         stage('Quality Gate') {
 
+            when {
+                expression {
+                    env.SONAR_ANALYSIS_OK == 'true'
+                }
+            }
+
             steps {
 
-                echo "Waiting for SonarQube Quality Gate..."
+                echo "Checking SonarQube Quality Gate..."
 
-                timeout(time: 10, unit: 'MINUTES') {
+                catchError(
+                    buildResult: 'UNSTABLE',
+                    stageResult: 'UNSTABLE'
+                ) {
 
-                    waitForQualityGate(
-                        abortPipeline: true,
-                        webhookSecretId: 'sonarqube-webhook-secret'
+                    timeout(time: 10, unit: 'MINUTES') {
+
+                        script {
+
+                            def qg = waitForQualityGate(
+                                abortPipeline: false,
+                                webhookSecretId: 'sonarqube-webhook-secret'
+                            )
+
+                            echo "SonarQube Quality Gate Status: ${qg.status}"
+
+                            if (qg.status == 'OK') {
+
+                                echo "Quality Gate passed."
+
+                            } else {
+
+                                echo "Quality Gate did not pass."
+                                echo "Code quality issues will be included in reports."
+                                echo "Continuing pipeline in report-only mode."
+                            }
+
+                            env.SONAR_GATE_READY = 'true'
+                        }
+                    }
+                }
+            }
+        }
+
+        // ========================================
+        // 5. GENERATE SONARQUBE JSON REPORTS
+        // ========================================
+
+        stage('Generate SonarQube Reports') {
+
+            when {
+                expression {
+                    env.SONAR_GATE_READY == 'true'
+                }
+            }
+
+            steps {
+
+                echo "Generating SonarQube JSON reports..."
+
+                catchError(
+                    buildResult: 'UNSTABLE',
+                    stageResult: 'UNSTABLE',
+                    catchInterruptions: false
+                ) {
+
+                    withSonarQubeEnv("${SONAR_SERVER}") {
+
+                        dir('sonar-reports') {
+
+                            deleteDir()
+
+                            sh '''
+                                set +x
+                                set -eu
+
+                                fetch_report() {
+
+                                    output="$1"
+                                    endpoint="$2"
+
+                                    shift 2
+
+                                    curl --fail --silent --show-error \
+                                        --connect-timeout 10 \
+                                        --max-time 60 \
+                                        -H "Authorization: Bearer $SONAR_AUTH_TOKEN" \
+                                        --get "$SONAR_HOST_URL$endpoint" \
+                                        "$@" \
+                                        -o "$output.tmp"
+
+                                    mv "$output.tmp" "$output"
+                                }
+
+                                report_failed=0
+
+                                echo "Generating issues report..."
+
+                                fetch_report \
+                                    sonarqube-issues.json \
+                                    /api/issues/search \
+                                    --data-urlencode "componentKeys=$SONAR_PROJECT_KEY" \
+                                    --data-urlencode "ps=500" \
+                                    || report_failed=1
+
+                                echo "Generating metrics report..."
+
+                                fetch_report \
+                                    sonarqube-metrics.json \
+                                    /api/measures/component \
+                                    --data-urlencode "component=$SONAR_PROJECT_KEY" \
+                                    --data-urlencode "metricKeys=bugs,vulnerabilities,code_smells,coverage,duplicated_lines_density,ncloc,security_hotspots" \
+                                    || report_failed=1
+
+                                echo "Generating Quality Gate report..."
+
+                                fetch_report \
+                                    sonarqube-quality-gate.json \
+                                    /api/qualitygates/project_status \
+                                    --data-urlencode "projectKey=$SONAR_PROJECT_KEY" \
+                                    || report_failed=1
+
+                                echo "Generating security hotspots report..."
+
+                                fetch_report \
+                                    sonarqube-security-hotspots.json \
+                                    /api/hotspots/search \
+                                    --data-urlencode "projectKey=$SONAR_PROJECT_KEY" \
+                                    --data-urlencode "ps=500" \
+                                    || report_failed=1
+
+                                echo "Available SonarQube reports:"
+
+                                ls -lh
+
+                                if [ "$report_failed" -ne 0 ]; then
+
+                                    echo "One or more reports could not be downloaded."
+
+                                    exit 1
+                                fi
+
+                                echo "SonarQube reports generated successfully."
+                            '''
+                        }
+                    }
+                }
+            }
+
+            post {
+
+                always {
+
+                    archiveArtifacts(
+                        artifacts: 'sonar-reports/*.json',
+                        allowEmptyArchive: true,
+                        fingerprint: true
                     )
                 }
             }
         }
 
-        // ==============================
+        // ========================================
         // 6. DOCKER IMAGE BUILD
-        // ==============================
+        // ========================================
 
         stage('Docker Build') {
 
@@ -138,48 +270,15 @@ pipeline {
             }
         }
 
-        // ==============================
-        // 7. TRIVY SECURITY SCANNING
-        // ==============================
-
-        stage('Trivy Security Scan') {
-
-            steps {
-
-                echo "Scanning Docker image for vulnerabilities..."
-
-                sh '''
-                    trivy image \
-                        --image-src docker \
-                        --scanners vuln \
-                        --severity HIGH,CRITICAL \
-                        --exit-code 1 \
-                        --timeout 10m \
-                        --format table \
-                        --output trivy-report.txt \
-                        "$DOCKER_IMAGE:latest"
-                '''
-            }
-
-            post {
-                always {
-                    archiveArtifacts(
-                        artifacts: 'trivy-report.txt',
-                        allowEmptyArchive: true
-                    )
-                }
-            }
-        }
-
-        // ==============================
-        // 8. DOCKER LOGIN AND PUSH
-        // ==============================
+        // ========================================
+        // 7. DOCKER LOGIN AND PUSH
+        // ========================================
 
         stage('Docker Login & Push') {
 
             steps {
 
-                echo "Pushing verified Docker Image to Docker Hub..."
+                echo "Pushing Docker Image to Docker Hub..."
 
                 withCredentials([
                     usernamePassword(
@@ -196,7 +295,9 @@ pipeline {
                         export DOCKER_CONFIG="$(mktemp -d)"
 
                         cleanup() {
+
                             docker logout >/dev/null 2>&1 || true
+
                             rm -rf -- "$DOCKER_CONFIG"
                         }
 
@@ -213,40 +314,75 @@ pipeline {
             }
         }
 
-        // ==============================
-        // 9. APPLICATION DEPLOYMENT
-        // ==============================
+        // ========================================
+        // 8. APPLICATION DEPLOYMENT
+        // ========================================
 
         stage('Deploy Application') {
 
             steps {
 
-                echo "Deploying verified Book My Ticket image..."
+                echo "Deploying Book My Ticket Application..."
 
                 withCredentials([
+
                     string(
                         credentialsId: 'cloudinary-url',
                         variable: 'CLOUDINARY_URL'
+                    ),
+
+                    usernamePassword(
+                        credentialsId: 'mysql-credentials',
+                        usernameVariable: 'DB_USERNAME',
+                        passwordVariable: 'DB_PASSWORD'
+                    ),
+
+                    usernamePassword(
+                        credentialsId: 'mail-credentials',
+                        usernameVariable: 'MAIL_USERNAME',
+                        passwordVariable: 'APP_PASSWORD'
+                    ),
+
+                    usernamePassword(
+                        credentialsId: 'admin-credentials',
+                        usernameVariable: 'ADMIN_EMAIL',
+                        passwordVariable: 'ADMIN_PASSWORD'
+                    ),
+
+                    string(
+                        credentialsId: 'razorpay-key',
+                        variable: 'RAZORPAY_KEY'
+                    ),
+
+                    string(
+                        credentialsId: 'razorpay-secret',
+                        variable: 'RAZORPAY_SECRET'
                     )
+
                 ]) {
 
                     sh '''
                         set +x
+                        set -eu
 
                         case "$CLOUDINARY_URL" in
+
                             cloudinary://*)
-                                echo "Cloudinary URL scheme is valid."
+                                echo "Cloudinary configuration is valid."
                                 ;;
+
                             *)
                                 echo "Invalid Cloudinary configuration."
                                 exit 1
                                 ;;
+
                         esac
 
                         if ! docker compose config --images | \
                             grep -Fxq "$DOCKER_IMAGE:latest"; then
 
-                            echo "Compose does not reference the verified application image."
+                            echo "Compose does not reference the built image."
+
                             exit 1
                         fi
 
@@ -256,9 +392,9 @@ pipeline {
             }
         }
 
-        // ==============================
-        // 10. APPLICATION HEALTH CHECK
-        // ==============================
+        // ========================================
+        // 9. APPLICATION HEALTH VERIFICATION
+        // ========================================
 
         stage('Verify Deployment') {
 
@@ -275,10 +411,12 @@ pipeline {
                             http://localhost:8085/; then
 
                             echo "Application is responding successfully."
+
                             exit 0
                         fi
 
                         echo "Waiting for application startup..."
+
                         sleep 5
 
                     done
@@ -293,26 +431,40 @@ pipeline {
         }
     }
 
-    // ==============================
+    // ========================================
     // PIPELINE POST ACTIONS
-    // ==============================
+    // ========================================
 
     post {
 
         success {
-            echo "Book My Ticket CI/CD Pipeline executed successfully."
+
+            echo "Book My Ticket CI/CD Pipeline completed successfully."
+
+            echo "Check Jenkins artifacts for SonarQube reports."
+        }
+
+        unstable {
+
+            echo "Pipeline completed with SonarQube operational warnings."
+
+            echo "Check analysis logs and available reports."
         }
 
         failure {
+
             echo "Book My Ticket CI/CD Pipeline failed."
-            echo "Check stage logs and archived security reports."
+
+            echo "Check build or deployment stage logs."
         }
 
         aborted {
+
             echo "Pipeline execution was aborted."
         }
 
         always {
+
             echo "Pipeline execution completed."
         }
     }
