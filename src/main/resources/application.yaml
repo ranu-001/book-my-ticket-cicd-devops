@@ -8,8 +8,8 @@ spring:
 
   datasource:
     url: jdbc:mysql://mysql:3306/bookmyticket?createDatabaseIfNotExist=true
-    username: root
-    password: 1234
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
 
   jpa:
     hibernate:
@@ -26,7 +26,7 @@ spring:
   mail:
     host: smtp.gmail.com
     port: 587
-    username: saishkulkarni7@gmail.com
+    username: ${MAIL_USERNAME}
     password: ${APP_PASSWORD}
     properties:
       mail:
@@ -36,8 +36,12 @@ spring:
             enable: true
 
 admin:
-  email: admin@gmail.com
-  password: admin
+  email: ${ADMIN_EMAIL}
+  password: ${ADMIN_PASSWORD}
 
 cloudinary:
   url: ${CLOUDINARY_URL}
+
+razorpay:
+  key: ${RAZORPAY_KEY}
+  secret: ${RAZORPAY_SECRET}
