@@ -294,10 +294,13 @@ pipeline {
                                     --data-urlencode "projectKey=$SONAR_PROJECT_KEY" \
                                     || report_failed=1
 
+                                echo "Generating security hotspots report..."
+
                                 fetch_report \
                                     sonarqube-security-hotspots.json \
                                     /api/hotspots/search \
-                                    --data-urlencode "projectKey=$SONAR_PROJECT_KEY" \
+                                    --data-urlencode "project=$SONAR_PROJECT_KEY" \
+                                    --data-urlencode "p=1" \
                                     --data-urlencode "ps=100" \
                                     || report_failed=1
 
