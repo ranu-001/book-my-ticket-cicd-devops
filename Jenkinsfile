@@ -116,6 +116,7 @@ def diagnostic(tool, stage, code, text, fallback=None):
         (r'unknown command', 'Unsupported scanner subcommand', 'Check installed CLI version and help.'),
         (r'\\b401\\b|unauthorized|authentication failed', 'Authentication rejected (possible HTTP 401)', 'Verify the scoped credential and authentication configuration.'),
         (r'\\b403\\b|forbidden|permission denied|access denied', 'Access denied', 'Verify service account permissions and resource access.'),
+        (r'not writable|read-only file system', 'Output or report path is not writable', 'Check that the tool can write to the report location.'),
         (r'\\b404\\b|not found|no such image|no such file', 'Requested resource or file not found', 'Verify the image, executable, path or API endpoint.'),
         (r'\\b400\\b|bad request', 'Invalid API request (possible HTTP 400)', 'Verify API parameters against the installed server version.'),
         (r'timed out|timeout|deadline exceeded', 'Operation timed out', 'Check connectivity, load and configured timeout.'),
@@ -231,6 +232,7 @@ PYDIAG
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -262,6 +264,7 @@ def show_debug(label, command, result, exc):
     print("---- GITLEAKS DEBUG (" + label + ") ----")
     print("command:", " ".join(command))
     print("exit code:", result.returncode if result is not None else "n/a")
+    print("stdout bytes:", len(result.stdout) if result is not None else "n/a")
     print("error:", str(exc))
     print("GITLEAKS_* variables set (names only):", sorted(k for k in os.environ if k.startswith("GITLEAKS")))
     for line in lines:
@@ -308,11 +311,12 @@ def export_snapshot(tmp):
 
 def scan(mode, label, scope, prepare=None):
     result = None
-    with tempfile.TemporaryDirectory(prefix="gitleaks-") as tmp:
-        raw = Path(tmp) / (label + ".json")
+    with tempfile.TemporaryDirectory(prefix="gitleaks-", dir=WORK) as tmp:
+        # The report is read from stdout ("-"), so scanning works even when the
+        # scanner cannot see this machine's /tmp or write report files here.
         command = [
             "gitleaks", mode, "--redact=100", "--exit-code", "10",
-            "--report-format", "json", "--report-path", str(raw),
+            "--report-format", "json", "--report-path", "-",
         ]
         if mode == "git":
             command.append("--log-opts=--all")
@@ -320,12 +324,13 @@ def scan(mode, label, scope, prepare=None):
         try:
             cwd = prepare(tmp) if prepare else None
             result = subprocess.run(
-                command, cwd=cwd, stdout=subprocess.DEVNULL,
+                command, cwd=cwd, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, timeout=SCAN_TIMEOUT,
             )
             if result.returncode not in (0, 10):
                 raise ValueError("Scanner execution failed")
-            data = json.loads(raw.read_text())
+            output = result.stdout.decode(errors="replace").strip()
+            data = [] if output in ("", "null") else json.loads(output)
             if (
                 not isinstance(data, list)
                 or not all(isinstance(item, dict) for item in data)
@@ -376,15 +381,23 @@ VERSION = tool_version()
 reports = {}
 incomplete = False
 
-for label, mode, scope, prepare in (
-    ("history", "git", "Fetched Git refs", None),
-    ("source", "dir", "Committed files at HEAD", export_snapshot),
-):
-    report, partial = scan(mode, label, scope, prepare)
-    incomplete = incomplete or partial
-    reports[label] = report
-    (OUT / ("gitleaks-" + label + ".json")).write_text(json.dumps(report, indent=2))
-    print("Gitleaks", label, report["status"], "findings:", report.get("totalIssues"))
+# Scratch space inside the workspace (not /tmp); removed when the scans end.
+WORK = Path(".gitleaks-tmp").resolve()
+shutil.rmtree(WORK, ignore_errors=True)
+WORK.mkdir(mode=0o700)
+
+try:
+    for label, mode, scope, prepare in (
+        ("history", "git", "Fetched Git refs", None),
+        ("source", "dir", "Committed files at HEAD", export_snapshot),
+    ):
+        report, partial = scan(mode, label, scope, prepare)
+        incomplete = incomplete or partial
+        reports[label] = report
+        (OUT / ("gitleaks-" + label + ".json")).write_text(json.dumps(report, indent=2))
+        print("Gitleaks", label, report["status"], "findings:", report.get("totalIssues"))
+finally:
+    shutil.rmtree(WORK, ignore_errors=True)
 
 total = sum(r.get("totalIssues") or 0 for r in reports.values())
 
