@@ -63,6 +63,9 @@ pipeline {
                 ) {
                     sh 'trivy --version'
                 }
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
+                    sh 'gitleaks version'
+                }
             }
         }
 
@@ -81,6 +84,10 @@ pipeline {
                     env.SONAR_GATE_READY = 'false'
                     env.DEPLOYMENT_COMPLETED = 'false'
                     env.HTML_REPORTS_READY = 'false'
+                }
+
+                dir('gitleaks-reports') {
+                    deleteDir()
                 }
 
                 dir('html-reports') {
@@ -104,6 +111,7 @@ pipeline {
                 sh '''
                     umask 077
 
+                    mkdir -p gitleaks-reports
                     mkdir -p sonar-reports
                     mkdir -p trivy-reports
                     mkdir -p container-reports
@@ -114,6 +122,60 @@ pipeline {
         // ========================================
         // 3. BUILD APPLICATION
         // ========================================
+
+        stage('Gitleaks Secret Scanning') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
+                    sh '''
+                        set +x
+                        set -eu
+                        umask 077
+                        python3 - <<'PYTHON'
+import json, subprocess, tempfile
+from pathlib import Path
+
+out = Path('gitleaks-reports')
+failed = False
+with tempfile.TemporaryDirectory(prefix='gitleaks-') as tmp:
+    for mode, label in [('git', 'history'), ('dir', 'source')]:
+        raw = Path(tmp) / (label + '.json')
+        command = ['gitleaks', mode, '--redact=100', '--no-banner',
+                   '--exit-code', '10', '--report-format', 'json',
+                   '--report-path', str(raw)]
+        if mode == 'git':
+            command += ['--log-opts=--all']
+        command += ['.']
+        try:
+            result = subprocess.run(command, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=900)
+            if result.returncode not in (0, 10):
+                raise ValueError('Scanner execution failed')
+            data = json.loads(raw.read_text())
+            if not isinstance(data, list) or (result.returncode == 10 and not data):
+                raise ValueError('Invalid findings report')
+            # Allowlist metadata only; never retain Match, Secret or commit messages.
+            findings = [{k: v.get(k) for k in ('RuleID', 'File', 'StartLine', 'EndLine', 'Commit')} for v in data]
+            shallow = mode == 'git' and subprocess.check_output(
+                ['git', 'rev-parse', '--is-shallow-repository'], text=True).strip() == 'true'
+            report = {'status': 'PARTIAL' if shallow else 'COMPLETED',
+                      'scope': 'Fetched Git refs' if mode == 'git' else 'Workspace files',
+                      'totalIssues': len(findings), 'findings': findings}
+            if shallow:
+                report['reason'] = 'Shallow checkout; history coverage is incomplete.'
+                failed = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            report = {'status': 'ERROR', 'totalIssues': None, 'findings': [],
+                      'reason': 'Scanner failed or report invalid; verify CLI compatibility.'}
+            failed = True
+        (out / ('gitleaks-' + label + '.json')).write_text(json.dumps(report, indent=2))
+        print('Gitleaks', label, report['status'], 'findings:', report['totalIssues'])
+if failed:
+    raise SystemExit(1)
+PYTHON
+                    '''
+                }
+            }
+        }
 
         stage('Build JAR') {
 
@@ -1167,6 +1229,12 @@ summary = {
         ).is_file()
     },
 
+    "gitleaks": {
+        label: {k: report.get(k) for k in ("status", "totalIssues", "scope", "reason")}
+        for label in ("history", "source")
+        for report in [read_report("gitleaks-reports/gitleaks-" + label + ".json") or {"status": "NOT_AVAILABLE", "totalIssues": None}]
+    },
+
     "imageVulnerabilities": trivy_summary(
         "trivy-reports/image-vulnerabilities.json",
         "Vulnerabilities"
@@ -1300,6 +1368,18 @@ for i,f in enumerate(files): trivy(f,'container-vulnerabilities-'+str(i+1)+'.htm
 if not files:
     s=read('container-reports/container-scan-status.json')
     page('container-vulnerabilities.html','Container backing image vulnerabilities',s.get('status','UNKNOWN') if s else 'NOT AVAILABLE','<p>'+esc(s.get('reason') if s else 'No successful container image reports. Check console.')+'</p>')
+for label in ('history','source'):
+    name='gitleaks-'+label+'.html'
+    title='Gitleaks '+label+' secret findings'
+    d=read('gitleaks-reports/gitleaks-'+label+'.json')
+    if d is None:
+        missing(name,title)
+        continue
+    rows=[[v.get('RuleID'),v.get('File'),v.get('StartLine'),v.get('EndLine'),v.get('Commit'),'Potential exposed credential; validate the rule and location. Rotate or revoke confirmed secrets, remove from source and use secure credential storage. Coordinate history cleanup if required.'] for v in d.get('findings',[])]
+    body='<p>Scope: '+esc(d.get('scope'))+' | Findings: '+esc(d.get('totalIssues'))+'</p><p>'+esc(d.get('reason','Secret values omitted. History and source counts may overlap.'))+'</p>'
+    if d.get('status') in ('COMPLETED','PARTIAL'):
+        body+=table(['Secret detection rule','Affected file','Start line','End line','Commit','Risk and recommended action'],rows)
+    page(name,title,d.get('status','UNKNOWN'),body,{'Findings':len(rows)} if d.get('totalIssues') is not None else {})
 links=''.join('<li><a href="'+esc(n)+'">'+esc(t)+'</a> — '+esc(s)+' — '+esc(', '.join(k+': '+str(v) for k,v in c.items()) or 'See report')+'</li>' for n,t,s,c in pages)
 page('security-summary.html','Security dashboard','REPORT ONLY','<p>Findings do not automatically block deployment. Missing or skipped reports are not evidence of safety. Container image findings may overlap with application image findings.</p><ul>'+links+'</ul>')
 if problems: raise SystemExit('One or more JSON reports could not be parsed.')
@@ -1369,7 +1449,7 @@ PYTHON
         always {
 
             archiveArtifacts(
-                artifacts: 'sonar-reports/*.json,sonar-reports/*.error.txt,trivy-reports/*.json,container-reports/*.json,security-summary.json,html-reports/*.html',
+                artifacts: 'gitleaks-reports/*.json,sonar-reports/*.json,sonar-reports/*.error.txt,trivy-reports/*.json,container-reports/*.json,security-summary.json,html-reports/*.html',
                 allowEmptyArchive: true,
                 fingerprint: true
             )
