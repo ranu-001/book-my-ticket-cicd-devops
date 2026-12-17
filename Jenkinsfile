@@ -30,6 +30,10 @@ pipeline {
         SONAR_PROJECT_KEY = "book-my-ticket"
 
         COMPOSE_PROJECT_NAME = "book-my-ticket"
+
+        // Temporary: print Gitleaks error output in the console when a scan fails.
+        // Set to "false" once the scan works.
+        GITLEAKS_DEBUG = "true"
     }
 
     stages {
@@ -226,6 +230,7 @@ PYDIAG
                                 python3 - <<'PYTHON'
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -245,6 +250,23 @@ SHALLOW_HELP = (
     "the job Git settings (Additional Behaviours > Advanced clone behaviours) "
     "and rebuild."
 )
+DEBUG = os.environ.get("GITLEAKS_DEBUG", "false") == "true"
+
+
+def show_debug(label, command, result, exc):
+    # Console only; never written to the reports. Runs only when a scan fails.
+    if not DEBUG:
+        return
+    stderr = result.stderr if result is not None else getattr(exc, "stderr", None)
+    lines = (stderr or b"").decode(errors="replace").splitlines()[-15:]
+    print("---- GITLEAKS DEBUG (" + label + ") ----")
+    print("command:", " ".join(command))
+    print("exit code:", result.returncode if result is not None else "n/a")
+    print("error:", str(exc))
+    print("GITLEAKS_* variables set (names only):", sorted(k for k in os.environ if k.startswith("GITLEAKS")))
+    for line in lines:
+        print("stderr:", re.sub("(?<=://)[^/@ ]+@", "***@", line)[:300])
+    print("---- END GITLEAKS DEBUG ----")
 
 
 def tool_version():
@@ -339,6 +361,7 @@ def scan(mode, label, scope, prepare=None):
                 if report_problem else None
             )
             code = result.returncode if result is not None else getattr(exc, "returncode", None)
+            show_debug(label, command, result, exc)
             record = diagnostic("gitleaks", "Gitleaks " + label, code, text, fallback)
             return {
                 **record,
