@@ -79,7 +79,15 @@ pipeline {
                 script {
                     env.SONAR_ANALYSIS_OK = 'false'
                     env.SONAR_GATE_READY = 'false'
+                    env.DEPLOYMENT_COMPLETED = 'false'
+                    env.HTML_REPORTS_READY = 'false'
                 }
+
+                dir('html-reports') {
+                    deleteDir()
+                }
+
+                sh 'rm -f -- security-summary.json'
 
                 dir('sonar-reports') {
                     deleteDir()
@@ -1204,6 +1212,120 @@ PYTHON
         // 16. VERIFY APPLICATION DEPLOYMENT
         // ========================================
 
+        stage('Generate Developer HTML Reports') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
+                    sh '''
+                        set -eu
+                        umask 077
+                        python3 - <<'PYTHON'
+import json, os, html
+from pathlib import Path
+from collections import Counter
+out = Path('html-reports')
+out.mkdir(exist_ok=True)
+order = {'BLOCKER':0,'CRITICAL':0,'HIGH':1,'MAJOR':2,'MEDIUM':2,'LOW':3,'MINOR':3,'INFO':4,'UNKNOWN':5}
+pages = []
+problems = []
+def read(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError):
+        problems.append(str(path))
+        return None
+def esc(value):
+    if value is None or value == '': value = 'Not provided'
+    return html.escape(str(value), quote=True)
+def table(headers, rows):
+    if not rows: return '<p>No findings in this report.</p>'
+    return '<table border="1" cellpadding="6" cellspacing="0"><thead><tr>'+''.join('<th>'+esc(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in row)+'</tr>' for row in rows)+'</tbody></table>'
+def page(name,title,status,body,counts=None):
+    pages.append((name,title,status,counts or {}))
+    (out/name).write_text('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+esc(title)+'</title></head><body><h1>'+esc(title)+'</h1><p>Application: '+esc(os.getenv('APP_NAME'))+' | Build: '+esc(os.getenv('BUILD_NUMBER'))+'</p><p><strong>Status: '+esc(status)+'</strong></p>'+body+'</body></html>',encoding='utf-8')
+def counts(rows): return dict(Counter(str(r[0]) for r in rows))
+def sorted_rows(rows): return sorted(rows,key=lambda r:order.get(str(r[0]),5))
+def missing(name,title): page(name,title,'NOT AVAILABLE','<p>Report missing or unreadable. Check scanner execution; this is not a clean scan.</p>')
+def trivy(path,name,title,kind):
+    d=read(path)
+    if d is None: return missing(name,title)
+    rows=[]
+    for result in d.get('Results') or []:
+        for v in result.get(kind) or []:
+            if kind=='Vulnerabilities':
+                fixed=v.get('FixedVersion')
+                rows.append([v.get('Severity','UNKNOWN'),v.get('VulnerabilityID'),result.get('Target'),v.get('PkgName'),v.get('InstalledVersion'),fixed or 'No fix listed',v.get('Title'),v.get('Description'),v.get('PrimaryURL'), 'Review and upgrade to a compatible patched version; rebuild and rescan.' if fixed else 'Review vendor advisory and mitigations; track patch availability.'])
+            elif kind=='Secrets':
+                rows.append([v.get('Severity','UNKNOWN'),v.get('RuleID'),result.get('Target'),v.get('Category'),v.get('StartLine'),v.get('EndLine'),'Validate finding, rotate exposed credential and remove it from image/source.'])
+            elif kind=='Misconfigurations':
+                if str(v.get('Status','FAIL')).upper()!='FAIL': continue
+                rows.append([v.get('Severity','UNKNOWN'),v.get('ID'),result.get('Target'),v.get('Title'),v.get('Description'),v.get('Message'),v.get('Resolution'),v.get('PrimaryURL')])
+    headers={'Vulnerabilities':['Severity','CVE / advisory','Target','Package','Installed','Reported fixed version','Title','Description','Reference','Suggested action'],'Secrets':['Severity','Rule','Target','Category','Start line','End line','Suggested action'],'Misconfigurations':['Severity','Rule','Target','Title','Description','Finding','Resolution','Reference']}[kind]
+    page(name,title,'COMPLETED', '<p>Findings: '+str(len(rows))+' (not necessarily unique vulnerabilities).</p>'+table(headers,sorted_rows(rows)),counts(rows))
+sonar=read('sonar-reports/sonarqube-issues.json')
+if sonar is None: missing('sonarqube-issues.html','SonarQube source issues')
+else:
+    rows=[]
+    for v in sonar.get('issues') or []:
+        impacts=v.get('impacts') or []
+        severity=min((i.get('severity','UNKNOWN') for i in impacts),key=lambda s:order.get(s,5),default=v.get('severity','UNKNOWN'))
+        rows.append([severity,v.get('rule'),v.get('component'),v.get('line'),v.get('message'),v.get('issueStatus',v.get('status')),v.get('effort'),', '.join(str(i.get('softwareQuality')) for i in impacts) or v.get('type'),'Review the rule and affected code; fix and rerun analysis.'])
+    total=sonar.get('total',sonar.get('paging',{}).get('total',len(rows)))
+    page('sonarqube-issues.html','SonarQube source issues','PARTIAL' if total>len(rows) else 'COMPLETED','<p>Showing '+esc(len(rows))+' of '+esc(total)+' reported issues. Counts below cover retrieved entries.</p>'+table(['Severity','Rule','File','Line','Exact issue','Status','Effort','Quality impact','Suggested action'],sorted_rows(rows)),counts(rows))
+gate=read('sonar-reports/sonarqube-quality-gate.json')
+if gate is None: missing('sonarqube-quality-gate.html','SonarQube Quality Gate')
+else:
+    g=gate.get('projectStatus',{})
+    page('sonarqube-quality-gate.html','SonarQube Quality Gate',g.get('status','UNKNOWN'),'<p>Only configured conditions are evaluated. A pass does not mean issue-free code.</p>'+table(['Metric','Comparator','Failure threshold','Actual','Status'],[[v.get('metricKey'),v.get('comparator'),v.get('errorThreshold'),v.get('actualValue'),v.get('status')] for v in g.get('conditions',[])]))
+m=read('sonar-reports/sonarqube-metrics.json')
+if m is None: missing('sonarqube-metrics.html','SonarQube metrics')
+else: page('sonarqube-metrics.html','SonarQube metrics','COMPLETED',table(['Metric','Value'],[[v.get('metric'),v.get('value')] for v in m.get('component',{}).get('measures',[])]))
+h=read('sonar-reports/sonarqube-security-hotspots.json')
+if h is None: missing('sonarqube-hotspots.html','SonarQube security hotspots')
+else:
+    items=h.get('hotspots') or []
+    total=h.get('paging',{}).get('total',len(items))
+    page('sonarqube-hotspots.html','SonarQube security hotspots','PARTIAL' if total>len(items) else 'COMPLETED','<p>Showing '+esc(len(items))+' of '+esc(total)+'. Hotspots require manual review, not automatic classification as vulnerabilities.</p>'+table(['File','Line','Message','Review priority','Status'],[[v.get('component'),v.get('line'),v.get('message'),v.get('vulnerabilityProbability'),v.get('status')] for v in items]))
+trivy('trivy-reports/image-vulnerabilities.json','image-vulnerabilities.html','Image vulnerabilities','Vulnerabilities')
+trivy('trivy-reports/image-secrets.json','image-secrets.html','Image secrets (redacted)','Secrets')
+trivy('trivy-reports/docker-misconfigurations.json','docker-misconfigurations.html','Docker / infrastructure misconfigurations','Misconfigurations')
+a=read('container-reports/container-issues.json')
+if a is None: missing('container-issues.html','Container configuration audit')
+else:
+    rows=[[v.get('severity'),c.get('container'),v.get('id'),v.get('issue'),v.get('recommendation')] for c in a.get('containers',[]) for v in c.get('issues',[])]
+    page('container-issues.html','Container configuration audit',a.get('status','UNKNOWN'),'<p>'+esc(a.get('reason','Custom configuration checks; not runtime threat detection.'))+' | Containers scanned: '+esc(a.get('containersScanned'))+'</p>'+table(['Severity','Container','Rule','Issue','Recommendation'],sorted_rows(rows)),counts(rows))
+files=sorted(Path('container-reports').glob('*-vulnerabilities.json'))
+for i,f in enumerate(files): trivy(f,'container-vulnerabilities-'+str(i+1)+'.html','Container backing image: '+f.stem,'Vulnerabilities')
+if not files:
+    s=read('container-reports/container-scan-status.json')
+    page('container-vulnerabilities.html','Container backing image vulnerabilities',s.get('status','UNKNOWN') if s else 'NOT AVAILABLE','<p>'+esc(s.get('reason') if s else 'No successful container image reports. Check console.')+'</p>')
+links=''.join('<li><a href="'+esc(n)+'">'+esc(t)+'</a> — '+esc(s)+' — '+esc(', '.join(k+': '+str(v) for k,v in c.items()) or 'See report')+'</li>' for n,t,s,c in pages)
+page('security-summary.html','Security dashboard','REPORT ONLY','<p>Findings do not automatically block deployment. Missing or skipped reports are not evidence of safety. Container image findings may overlap with application image findings.</p><ul>'+links+'</ul>')
+if problems: raise SystemExit('One or more JSON reports could not be parsed.')
+PYTHON
+                    '''
+                    script { env.HTML_REPORTS_READY = 'true' }
+                }
+            }
+        }
+
+        stage('Publish Developer HTML Reports') {
+            when { expression { env.HTML_REPORTS_READY == 'true' } }
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
+                    publishHTML(target: [
+                        reportDir: 'html-reports',
+                        reportFiles: 'security-summary.html',
+                        reportName: 'Security Dashboard',
+                        keepAll: true,
+                        alwaysLinkToLastBuild: true,
+                        allowMissing: false
+                    ])
+                }
+            }
+        }
+
         stage('Verify Deployment') {
 
             when {
@@ -1247,7 +1369,7 @@ PYTHON
         always {
 
             archiveArtifacts(
-                artifacts: 'sonar-reports/*.json,sonar-reports/*.error.txt,trivy-reports/*.json,container-reports/*.json,security-summary.json',
+                artifacts: 'sonar-reports/*.json,sonar-reports/*.error.txt,trivy-reports/*.json,container-reports/*.json,security-summary.json,html-reports/*.html',
                 allowEmptyArchive: true,
                 fingerprint: true
             )
@@ -1259,7 +1381,7 @@ PYTHON
         success {
 
             echo "Pipeline completed successfully."
-            echo "Review security findings in JSON reports."
+            echo "Review Security Dashboard and archived JSON/HTML reports."
         }
 
         unstable {
