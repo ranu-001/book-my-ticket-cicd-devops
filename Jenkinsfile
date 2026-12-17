@@ -95,6 +95,72 @@ pipeline {
                 }
 
                 sh 'rm -f -- security-summary.json'
+                dir('scan-diagnostics') { deleteDir() }
+                sh '''
+                    set -eu
+                    umask 077
+                    mkdir -p scan-diagnostics
+                    printf '%s' "$BUILD_NUMBER" > scan-diagnostics/build-number
+                    cat > scan-diagnostics/runner.py <<'PYDIAG'
+import json, os, re, subprocess, sys, tempfile, uuid
+from pathlib import Path
+
+def diagnostic(tool, stage, code, text, fallback=None):
+    # Publish only controlled descriptions and safe option names, never raw logs.
+    patterns = [
+        (r'unknown (?:flag|option)|flag provided but not defined|unrecognized (?:argument|option)', 'Unsupported command-line option', 'Check installed CLI help and correct the option.'),
+        (r'unknown command', 'Unsupported scanner subcommand', 'Check installed CLI version and help.'),
+        (r'\\b401\\b|unauthorized|authentication failed', 'Authentication rejected (possible HTTP 401)', 'Verify the scoped credential and authentication configuration.'),
+        (r'\\b403\\b|forbidden|permission denied|access denied', 'Access denied', 'Verify service account permissions and resource access.'),
+        (r'\\b404\\b|not found|no such image|no such file', 'Requested resource or file not found', 'Verify the image, executable, path or API endpoint.'),
+        (r'\\b400\\b|bad request', 'Invalid API request (possible HTTP 400)', 'Verify API parameters against the installed server version.'),
+        (r'timed out|timeout|deadline exceeded', 'Operation timed out', 'Check connectivity, load and configured timeout.'),
+        (r'no space left', 'Insufficient disk space', 'Check available disk space; request approved cleanup.'),
+        (r'certificate|x509|tls handshake', 'TLS or certificate validation failure', 'Verify trusted CA and server certificate; do not disable verification.'),
+        (r'could not resolve|no such host|temporary failure in name resolution', 'DNS resolution failure', 'Check DNS and approved network access.'),
+        (r'connection refused|no route to host|failed to connect|network is unreachable', 'Network connection failed', 'Check service availability and network routing.'),
+        (r'not a git repository|dubious ownership|bad revision', 'Git repository or revision access failure', 'Verify checkout, ownership and fetched references.'),
+        (r'database.*(?:download|update)|(?:download|update).*database', 'Scanner database download or update failed', 'Check registry access, network and scanner cache.'),
+        (r'compilation failure|compilation error|cannot find symbol', 'Java compilation failed', 'Review compiler diagnostics and source dependencies.'),
+        (r'jsondecodeerror|invalid json|invalid findings report', 'Invalid JSON report', 'Verify scanner output and report schema.'),
+    ]
+    reason, action = fallback or ('Cause not identified from safe diagnostic patterns', 'Authorized operator: inspect restricted console or reproduce with safe diagnostic options.')
+    for pattern, message, recommendation in patterns:
+        if re.search(pattern, text, re.I):
+            reason, action = message, recommendation
+            break
+    option = re.search(r'(?:unknown flag:|unknown option:|flag provided but not defined:)\\s*(--?[a-zA-Z][a-zA-Z0-9-]{0,60})(?=\\s|$|[=:])', text, re.I)
+    if option and reason == 'Unsupported command-line option':
+        reason += ': ' + option.group(1)
+    record = dict(tool=tool, stage=stage, status='ERROR', exitCode=code, errorMessage=reason, recommendation=action, totalIssues=None, diagnosticType='Sanitized classification; raw output not published')
+    root = Path(os.environ['WORKSPACE']) / 'scan-diagnostics'
+    root.mkdir(mode=0o700, exist_ok=True)
+    (root / (uuid.uuid4().hex + '.json')).write_text(json.dumps(record, indent=2))
+    return record
+
+if __name__ == '__main__':
+    stage, tool, *args = sys.argv[1:]
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        try:
+            result = subprocess.run([tool, *args], stdout=stdout, stderr=stderr)
+            code = result.returncode
+        except OSError as exc:
+            diagnostic(tool, stage, 127, str(exc))
+            sys.exit(127)
+        if code:
+            stdout.seek(0); stderr.seek(0)
+            text = (stdout.read(2000000)+stderr.read(2000000)).decode(errors='replace')
+            record = diagnostic(tool, stage, code, text)
+            print(record['errorMessage'], file=sys.stderr)
+        # Preserve stdout for command substitutions; do not replay failed output.
+        if not code:
+            stdout.seek(0)
+            import shutil
+            shutil.copyfileobj(stdout, sys.stdout.buffer)
+        sys.exit(code if code >= 0 else 1)
+PYDIAG
+                '''
+
 
                 dir('sonar-reports') {
                     deleteDir()
@@ -120,62 +186,207 @@ pipeline {
         }
 
         // ========================================
-        // 3. BUILD APPLICATION
+        // 2b. SECRET SCANNING (GITLEAKS)
         // ========================================
+        //
+        // Two scans run on every build:
+        //   history : every commit reachable from the fetched Git refs
+        //   source  : the committed files at HEAD, exported with "git archive"
+        //             so build output and report folders are never scanned
+        //
+        // Secret values are never stored: findings are redacted by Gitleaks and
+        // only an allowlist of metadata fields is written to the reports.
+        //
+        // Script exit codes: 0 = clean, 10 = potential secrets found,
+        // 1 = a scan did not complete. Any non-zero result marks the build
+        // UNSTABLE, which also blocks Docker push and deployment.
+        //
+        // To suppress a confirmed false positive, add its fingerprint (shown in
+        // the Gitleaks HTML report) to a .gitleaksignore file in the repository,
+        // or add an allowlist to .gitleaks.toml.
 
         stage('Gitleaks Secret Scanning') {
+
             steps {
-                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
-                    sh '''
-                        set +x
-                        set -eu
-                        umask 077
-                        python3 - <<'PYTHON'
-import json, subprocess, tempfile
+
+                catchError(
+                    buildResult: 'UNSTABLE',
+                    stageResult: 'UNSTABLE',
+                    catchInterruptions: false
+                ) {
+
+                    script {
+
+                        def rc = sh(
+                            returnStatus: true,
+                            script: '''
+                                set +x
+                                set -u
+                                umask 077
+                                python3 - <<'PYTHON'
+import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
-out = Path('gitleaks-reports')
-failed = False
-with tempfile.TemporaryDirectory(prefix='gitleaks-') as tmp:
-    for mode, label in [('git', 'history'), ('dir', 'source')]:
-        raw = Path(tmp) / (label + '.json')
-        command = ['gitleaks', mode, '--redact=100', '--no-banner',
-                   '--exit-code', '10', '--report-format', 'json',
-                   '--report-path', str(raw)]
-        if mode == 'git':
-            command += ['--log-opts=--all']
-        command += ['.']
+sys.path.insert(0, str(Path(os.environ["WORKSPACE"]) / "scan-diagnostics"))
+from runner import diagnostic
+
+OUT = Path("gitleaks-reports")
+OUT.mkdir(mode=0o700, exist_ok=True)
+
+# Metadata only. Match, Secret, Author, Email and commit messages are dropped.
+KEEP = ("RuleID", "Description", "File", "StartLine", "EndLine", "Commit", "Fingerprint")
+SCAN_TIMEOUT = 900
+SHALLOW_HELP = (
+    "Shallow checkout; history coverage is incomplete. Disable shallow clone in "
+    "the job Git settings (Additional Behaviours > Advanced clone behaviours) "
+    "and rebuild."
+)
+
+
+def tool_version():
+    try:
+        done = subprocess.run(
+            ["gitleaks", "version"], capture_output=True, text=True, timeout=30
+        )
+        lines = done.stdout.strip().splitlines()
+        return lines[0] if done.returncode == 0 and lines else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def is_shallow():
+    done = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+    return done.stdout.strip() == "true"
+
+
+def export_snapshot(tmp):
+    # Export only committed files, so target/, reports and other build output
+    # in the workspace cannot cause duplicate or misleading findings.
+    archive = Path(tmp) / "source.tar"
+    source = Path(tmp) / "src"
+    source.mkdir()
+    subprocess.run(
+        ["git", "archive", "--format=tar", "-o", str(archive), "HEAD"],
+        check=True, capture_output=True, timeout=300,
+    )
+    subprocess.run(
+        ["tar", "-xf", str(archive), "-C", str(source)],
+        check=True, capture_output=True, timeout=300,
+    )
+    archive.unlink()
+    return source
+
+
+def scan(mode, label, scope, prepare=None):
+    result = None
+    with tempfile.TemporaryDirectory(prefix="gitleaks-") as tmp:
+        raw = Path(tmp) / (label + ".json")
+        command = [
+            "gitleaks", mode, "--redact=100", "--exit-code", "10",
+            "--report-format", "json", "--report-path", str(raw),
+        ]
+        if mode == "git":
+            command.append("--log-opts=--all")
+        command.append(".")
         try:
-            result = subprocess.run(command, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=900)
+            cwd = prepare(tmp) if prepare else None
+            result = subprocess.run(
+                command, cwd=cwd, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, timeout=SCAN_TIMEOUT,
+            )
             if result.returncode not in (0, 10):
-                raise ValueError('Scanner execution failed')
+                raise ValueError("Scanner execution failed")
             data = json.loads(raw.read_text())
-            if not isinstance(data, list) or (result.returncode == 10 and not data):
-                raise ValueError('Invalid findings report')
-            # Allowlist metadata only; never retain Match, Secret or commit messages.
-            findings = [{k: v.get(k) for k in ('RuleID', 'File', 'StartLine', 'EndLine', 'Commit')} for v in data]
-            shallow = mode == 'git' and subprocess.check_output(
-                ['git', 'rev-parse', '--is-shallow-repository'], text=True).strip() == 'true'
-            report = {'status': 'PARTIAL' if shallow else 'COMPLETED',
-                      'scope': 'Fetched Git refs' if mode == 'git' else 'Workspace files',
-                      'totalIssues': len(findings), 'findings': findings}
-            if shallow:
-                report['reason'] = 'Shallow checkout; history coverage is incomplete.'
-                failed = True
-        except (OSError, ValueError, subprocess.SubprocessError):
-            report = {'status': 'ERROR', 'totalIssues': None, 'findings': [],
-                      'reason': 'Scanner failed or report invalid; verify CLI compatibility.'}
-            failed = True
-        (out / ('gitleaks-' + label + '.json')).write_text(json.dumps(report, indent=2))
-        print('Gitleaks', label, report['status'], 'findings:', report['totalIssues'])
-if failed:
-    raise SystemExit(1)
+            if (
+                not isinstance(data, list)
+                or not all(isinstance(item, dict) for item in data)
+                or (result.returncode == 10 and not data)
+            ):
+                raise ValueError("Invalid findings report")
+            findings = sorted(
+                ({key: item.get(key) for key in KEEP} for item in data),
+                key=lambda f: (str(f["File"]), f["StartLine"] or 0, str(f["RuleID"])),
+            )
+            partial = mode == "git" and is_shallow()
+            status = "PARTIAL" if partial else ("FINDINGS" if findings else "COMPLETED")
+            report = {
+                "status": status,
+                "scope": scope,
+                "scannerVersion": VERSION,
+                "totalIssues": len(findings),
+                "findings": findings,
+            }
+            if partial:
+                report["reason"] = SHALLOW_HELP
+            return report, partial
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            stderr = result.stderr if result is not None else getattr(exc, "stderr", None)
+            text = (stderr or b"").decode(errors="replace") + " " + str(exc)
+            report_problem = (
+                isinstance(exc, (ValueError, FileNotFoundError))
+                and result is not None
+                and result.returncode in (0, 10)
+            )
+            fallback = (
+                ("Scanner report missing or invalid", "Verify report creation and JSON schema.")
+                if report_problem else None
+            )
+            code = result.returncode if result is not None else getattr(exc, "returncode", None)
+            record = diagnostic("gitleaks", "Gitleaks " + label, code, text, fallback)
+            return {
+                **record,
+                "scope": scope,
+                "scannerVersion": VERSION,
+                "findings": [],
+                "reason": record["errorMessage"],
+            }, True
+
+
+VERSION = tool_version()
+reports = {}
+incomplete = False
+
+for label, mode, scope, prepare in (
+    ("history", "git", "Fetched Git refs", None),
+    ("source", "dir", "Committed files at HEAD", export_snapshot),
+):
+    report, partial = scan(mode, label, scope, prepare)
+    incomplete = incomplete or partial
+    reports[label] = report
+    (OUT / ("gitleaks-" + label + ".json")).write_text(json.dumps(report, indent=2))
+    print("Gitleaks", label, report["status"], "findings:", report.get("totalIssues"))
+
+total = sum(r.get("totalIssues") or 0 for r in reports.values())
+
+if total:
+    print("Gitleaks: potential secrets detected. Values are redacted; see the Gitleaks reports.")
+    sys.exit(10)
+
+sys.exit(1 if incomplete else 0)
 PYTHON
-                    '''
+                            '''
+                        )
+
+                        if (rc == 10) {
+                            unstable('Gitleaks found potential secrets. Deployment is blocked until they are resolved.')
+                        } else if (rc != 0) {
+                            unstable("Gitleaks scan did not complete (exit code ${rc}). Treat this result as NOT clean.")
+                        }
+                    }
                 }
             }
         }
+
+        // ========================================
+        // 3. BUILD APPLICATION
+        // ========================================
 
         stage('Build JAR') {
 
@@ -184,6 +395,8 @@ PYTHON
                 echo "Building BookMyTicket application..."
 
                 sh '''
+                    set +x
+                    mvn() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Build JAR' mvn "$@"; }
                     mvn -B -ntp clean package -DskipTests
                 '''
             }
@@ -206,6 +419,8 @@ PYTHON
                     withSonarQubeEnv("${SONAR_SERVER}") {
 
                         sh '''
+                    set +x
+                    mvn() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'SonarQube Analysis' mvn "$@"; }
                             mvn -B -ntp \
                                 org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar \
                                 -Dsonar.projectKey="$SONAR_PROJECT_KEY" \
@@ -309,6 +524,8 @@ PYTHON
                         dir('sonar-reports') {
 
                             sh '''
+                    set +x
+                    curl() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Generate SonarQube Reports' curl "$@"; }
                                 set +x
                                 set -eu
                                 umask 077
@@ -393,6 +610,8 @@ PYTHON
             steps {
 
                 sh '''
+                    set +x
+                    docker() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Docker Build' docker "$@"; }
                     set -eu
 
                     docker build \
@@ -430,6 +649,8 @@ PYTHON
                 ) {
 
                     sh '''
+                    set +x
+                    trivy() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Trivy Image Vulnerability Scan' trivy "$@"; }
                         set -eu
                         umask 077
 
@@ -467,10 +688,13 @@ PYTHON
                 ) {
 
                     sh '''
+                    set +x
+                    trivy() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Trivy Image Secret Scan' trivy "$@"; }
                         set +x
                         set -eu
                         umask 077
 
+                        trap 'rm -f -- trivy-reports/image-secrets.json.tmp' EXIT
                         trivy image \
                             --image-src docker \
                             --scanners secret \
@@ -546,6 +770,8 @@ PYTHON
                 ) {
 
                     sh '''
+                    set +x
+                    trivy() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Docker Configuration Scan' trivy "$@"; }
                         set -eu
                         umask 077
 
@@ -726,6 +952,9 @@ PYTHON
                 ) {
 
                     sh '''
+                    set +x
+                    trivy() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Container Vulnerability Scan' trivy "$@"; }
+                    docker() { command python3 "$WORKSPACE/scan-diagnostics/runner.py" 'Container Vulnerability Scan' docker "$@"; }
                         set -eu
                         umask 077
 
@@ -1230,7 +1459,7 @@ summary = {
     },
 
     "gitleaks": {
-        label: {k: report.get(k) for k in ("status", "totalIssues", "scope", "reason")}
+        label: {k: report.get(k) for k in ("status", "totalIssues", "scope", "scannerVersion", "reason", "exitCode", "errorMessage", "recommendation")}
         for label in ("history", "source")
         for report in [read_report("gitleaks-reports/gitleaks-" + label + ".json") or {"status": "NOT_AVAILABLE", "totalIssues": None}]
     },
@@ -1264,6 +1493,7 @@ summary = {
     )
 }
 
+summary["scanErrors"] = [json.loads(f.read_text()) for f in sorted(Path("scan-diagnostics").glob("*.json"))]
 Path("security-summary.json").write_text(
     json.dumps(summary, indent=4)
 )
@@ -1314,7 +1544,7 @@ def page(name,title,status,body,counts=None):
     (out/name).write_text('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>'+esc(title)+'</title></head><body><h1>'+esc(title)+'</h1><p>Application: '+esc(os.getenv('APP_NAME'))+' | Build: '+esc(os.getenv('BUILD_NUMBER'))+'</p><p><strong>Status: '+esc(status)+'</strong></p>'+body+'</body></html>',encoding='utf-8')
 def counts(rows): return dict(Counter(str(r[0]) for r in rows))
 def sorted_rows(rows): return sorted(rows,key=lambda r:order.get(str(r[0]),5))
-def missing(name,title): page(name,title,'NOT AVAILABLE','<p>Report missing or unreadable. Check scanner execution; this is not a clean scan.</p>')
+def missing(name,title): page(name,title,'NOT AVAILABLE','<p>Report missing or unreadable. This is not a clean scan. See <a href="scan-errors.html">scanner diagnostics</a> for recorded causes and actions.</p>')
 def trivy(path,name,title,kind):
     d=read(path)
     if d is None: return missing(name,title)
@@ -1375,11 +1605,16 @@ for label in ('history','source'):
     if d is None:
         missing(name,title)
         continue
-    rows=[[v.get('RuleID'),v.get('File'),v.get('StartLine'),v.get('EndLine'),v.get('Commit'),'Potential exposed credential; validate the rule and location. Rotate or revoke confirmed secrets, remove from source and use secure credential storage. Coordinate history cleanup if required.'] for v in d.get('findings',[])]
-    body='<p>Scope: '+esc(d.get('scope'))+' | Findings: '+esc(d.get('totalIssues'))+'</p><p>'+esc(d.get('reason','Secret values omitted. History and source counts may overlap.'))+'</p>'
-    if d.get('status') in ('COMPLETED','PARTIAL'):
-        body+=table(['Secret detection rule','Affected file','Start line','End line','Commit','Risk and recommended action'],rows)
+    rows=[[v.get('RuleID'),v.get('Description'),v.get('File'),v.get('StartLine'),v.get('EndLine'),v.get('Commit'),v.get('Fingerprint'),'Potential exposed credential. Rotate or revoke confirmed secrets, remove them from source and keep them in a secrets manager. A secret found in history stays exposed until it is rotated, even after the file is fixed. Confirmed false positives: add the fingerprint to .gitleaksignore.'] for v in d.get('findings',[])]
+    body='<p>Scope: '+esc(d.get('scope'))+' | Findings: '+esc(d.get('totalIssues'))+' | Scanner: '+esc(d.get('scannerVersion'))+'</p><p>'+esc(d.get('reason','Secret values are redacted and omitted. History and source counts may overlap.'))+'</p>'
+    if d.get('status') == 'ERROR':
+        body += table(['Exit code','Why scan failed','Recommended action'], [[d.get('exitCode'),d.get('errorMessage'),d.get('recommendation')]])
+    if d.get('status') in ('COMPLETED','PARTIAL','FINDINGS'):
+        body+=table(['Rule','Rule description','Affected file','Start line','End line','Commit','Fingerprint','Risk and recommended action'],rows)
     page(name,title,d.get('status','UNKNOWN'),body,{'Findings':len(rows)} if d.get('totalIssues') is not None else {})
+diagnostics=[read(f) for f in sorted(Path('scan-diagnostics').glob('*.json'))]
+diagnostics=[d for d in diagnostics if d]
+page('scan-errors.html','Scanner execution errors','ERROR' if diagnostics else 'NO RECORDED ERRORS',table(['Tool','Stage','Exit code','Why it failed','Recommended action'],[[d.get('tool'),d.get('stage'),d.get('exitCode'),d.get('errorMessage'),d.get('recommendation')] for d in diagnostics]) if diagnostics else '<p>No command failures recorded. Missing or skipped scans must still be reviewed.</p>')
 links=''.join('<li><a href="'+esc(n)+'">'+esc(t)+'</a> — '+esc(s)+' — '+esc(', '.join(k+': '+str(v) for k,v in c.items()) or 'See report')+'</li>' for n,t,s,c in pages)
 page('security-summary.html','Security dashboard','REPORT ONLY','<p>Findings do not automatically block deployment. Missing or skipped reports are not evidence of safety. Container image findings may overlap with application image findings.</p><ul>'+links+'</ul>')
 if problems: raise SystemExit('One or more JSON reports could not be parsed.')
@@ -1448,12 +1683,49 @@ PYTHON
 
         always {
 
+            script {
+                if (fileExists('scan-diagnostics/build-number') && readFile('scan-diagnostics/build-number').trim() == env.BUILD_NUMBER) {
+                    catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
+                    sh '''
+                        set +x
+                        umask 077
+                        python3 - <<'PYFINAL'
+import json, html, os
+from pathlib import Path
+root=Path('scan-diagnostics')
+records=[json.loads(f.read_text()) for f in sorted(root.glob('*.json')) if f.name!='scan-errors.json']
+expected={'SonarQube issues':'sonar-reports/sonarqube-issues.json','SonarQube gate':'sonar-reports/sonarqube-quality-gate.json','SonarQube metrics':'sonar-reports/sonarqube-metrics.json','SonarQube hotspots':'sonar-reports/sonarqube-security-hotspots.json','Trivy image vulnerabilities':'trivy-reports/image-vulnerabilities.json','Trivy image secrets':'trivy-reports/image-secrets.json','Trivy configuration':'trivy-reports/docker-misconfigurations.json','Gitleaks history':'gitleaks-reports/gitleaks-history.json','Gitleaks source':'gitleaks-reports/gitleaks-source.json','Container audit':'container-reports/container-issues.json'}
+for stage,path in expected.items():
+    if not Path(path).is_file():
+        records.append(dict(tool=stage,stage=stage,status='NOT_AVAILABLE',exitCode=None,errorMessage='Expected report missing; scan may have failed or not run',recommendation='Review earlier stage diagnostics and Jenkins console.',totalIssues=None))
+summary=Path('security-summary.json')
+if summary.is_file():
+    data=json.loads(summary.read_text()); data['scanErrors']=records
+    summary.write_text(json.dumps(data,indent=2))
+(root/'scan-errors.json').write_text(json.dumps({'buildNumber':os.getenv('BUILD_NUMBER'),'diagnostics':records},indent=2))
+out=Path('html-reports'); out.mkdir(exist_ok=True)
+def esc(v): return html.escape(str(v if v is not None else 'Unavailable'),quote=True)
+rows=''.join('<tr>'+''.join('<td>'+esc(d.get(k))+'</td>' for k in ('tool','stage','status','exitCode','errorMessage','recommendation'))+'</tr>' for d in records)
+(out/'scan-errors.html').write_text('<!doctype html><html><meta charset="utf-8"><title>Scan diagnostics</title><h1>Scan diagnostics</h1><p>Sanitized classifications; raw logs are not published. Missing reports are not clean scans.</p><table border="1" cellpadding="6"><tr><th>Tool</th><th>Stage</th><th>Status</th><th>Exit code</th><th>Why it failed</th><th>Recommended action</th></tr>'+rows+'</table></html>')
+PYFINAL
+                    '''
+                    }
+                }
+            }
+
             archiveArtifacts(
-                artifacts: 'gitleaks-reports/*.json,sonar-reports/*.json,sonar-reports/*.error.txt,trivy-reports/*.json,container-reports/*.json,security-summary.json,html-reports/*.html',
+                artifacts: 'gitleaks-reports/*.json,sonar-reports/*.json,trivy-reports/*.json,container-reports/*.json,security-summary.json,html-reports/*.html,scan-diagnostics/*.json',
                 allowEmptyArchive: true,
                 fingerprint: true
             )
 
+            script {
+                if (fileExists('html-reports/scan-errors.html')) {
+                    catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
+                        publishHTML(target: [reportDir: 'html-reports', reportFiles: 'scan-errors.html', reportName: 'Scanner Diagnostics', keepAll: true, alwaysLinkToLastBuild: true, allowMissing: false])
+                    }
+                }
+            }
             echo "Pipeline execution completed."
             echo "Check Jenkins artifacts for security reports."
         }
