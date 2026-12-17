@@ -31,9 +31,7 @@ pipeline {
 
         COMPOSE_PROJECT_NAME = "book-my-ticket"
 
-        // Temporary: print Gitleaks error output in the console when a scan fails.
-        // Set to "false" once the scan works.
-        GITLEAKS_DEBUG = "true"
+        GITLEAKS_IMAGE = "ghcr.io/gitleaks/gitleaks:v8.30.1"
     }
 
     stages {
@@ -66,9 +64,6 @@ pipeline {
                     catchInterruptions: false
                 ) {
                     sh 'trivy --version'
-                }
-                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE', catchInterruptions: false) {
-                    sh 'gitleaks version'
                 }
             }
         }
@@ -113,6 +108,8 @@ def diagnostic(tool, stage, code, text, fallback=None):
     # Publish only controlled descriptions and safe option names, never raw logs.
     patterns = [
         (r'unknown (?:flag|option)|flag provided but not defined|unrecognized (?:argument|option)', 'Unsupported command-line option', 'Check installed CLI help and correct the option.'),
+        (r'cannot connect to the docker daemon|is the docker daemon running', 'Docker daemon unavailable', 'Verify Docker service and Jenkins access.'),
+        (r'pull access denied|manifest unknown|failed to pull|failed to resolve reference', 'Scanner image pull failed', 'Verify image tag and approved registry access.'),
         (r'unknown command', 'Unsupported scanner subcommand', 'Check installed CLI version and help.'),
         (r'\\b401\\b|unauthorized|authentication failed', 'Authentication rejected (possible HTTP 401)', 'Verify the scoped credential and authentication configuration.'),
         (r'\\b403\\b|forbidden|permission denied|access denied', 'Access denied', 'Verify service account permissions and resource access.'),
@@ -191,7 +188,7 @@ PYDIAG
         }
 
         // ========================================
-        // 2b. SECRET SCANNING (GITLEAKS)
+        // 2b. SECRET SCANNING (GITLEAKS - DOCKER)
         // ========================================
         //
         // Two scans run on every build:
@@ -199,7 +196,7 @@ PYDIAG
         //   source  : the committed files at HEAD, exported with "git archive"
         //             so build output and report folders are never scanned
         //
-        // Secret values are never stored: findings are redacted by Gitleaks and
+        // Temporary scanner reports are redacted by Gitleaks and
         // only an allowlist of metadata fields is written to the reports.
         //
         // Script exit codes: 0 = clean, 10 = potential secrets found,
@@ -210,7 +207,7 @@ PYDIAG
         // the Gitleaks HTML report) to a .gitleaksignore file in the repository,
         // or add an allowlist to .gitleaks.toml.
 
-        stage('Gitleaks Secret Scanning') {
+        stage('Gitleaks Secret Scanning (Docker)') {
 
             steps {
 
@@ -236,6 +233,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(os.environ["WORKSPACE"]) / "scan-diagnostics"))
@@ -252,35 +250,8 @@ SHALLOW_HELP = (
     "the job Git settings (Additional Behaviours > Advanced clone behaviours) "
     "and rebuild."
 )
-DEBUG = os.environ.get("GITLEAKS_DEBUG", "false") == "true"
-
-
-def show_debug(label, command, result, exc):
-    # Console only; never written to the reports. Runs only when a scan fails.
-    if not DEBUG:
-        return
-    stderr = result.stderr if result is not None else getattr(exc, "stderr", None)
-    lines = (stderr or b"").decode(errors="replace").splitlines()[-15:]
-    print("---- GITLEAKS DEBUG (" + label + ") ----")
-    print("command:", " ".join(command))
-    print("exit code:", result.returncode if result is not None else "n/a")
-    print("stdout bytes:", len(result.stdout) if result is not None else "n/a")
-    print("error:", str(exc))
-    print("GITLEAKS_* variables set (names only):", sorted(k for k in os.environ if k.startswith("GITLEAKS")))
-    for line in lines:
-        print("stderr:", re.sub("(?<=://)[^/@ ]+@", "***@", line)[:300])
-    print("---- END GITLEAKS DEBUG ----")
-
-
-def tool_version():
-    try:
-        done = subprocess.run(
-            ["gitleaks", "version"], capture_output=True, text=True, timeout=30
-        )
-        lines = done.stdout.strip().splitlines()
-        return lines[0] if done.returncode == 0 and lines else "unknown"
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
+IMAGE = os.environ["GITLEAKS_IMAGE"]
+VERSION = IMAGE.rsplit(":", 1)[-1]
 
 
 def is_shallow():
@@ -312,25 +283,31 @@ def export_snapshot(tmp):
 def scan(mode, label, scope, prepare=None):
     result = None
     with tempfile.TemporaryDirectory(prefix="gitleaks-", dir=WORK) as tmp:
-        # The report is read from stdout ("-"), so scanning works even when the
-        # scanner cannot see this machine's /tmp or write report files here.
-        command = [
-            "gitleaks", mode, "--redact=100", "--exit-code", "10",
-            "--report-format", "json", "--report-path", "-",
-        ]
-        if mode == "git":
-            command.append("--log-opts=--all")
-        command.append(".")
+        report_dir = Path(tmp) / "report"
+        report_dir.mkdir(mode=0o700)
+        report_file = report_dir / "findings.json"
+        container_name = "gitleaks-ci-" + uuid.uuid4().hex
         try:
-            cwd = prepare(tmp) if prepare else None
-            result = subprocess.run(
-                command, cwd=cwd, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=SCAN_TIMEOUT,
-            )
+            source = Path(prepare(tmp) if prepare else os.environ["WORKSPACE"]).resolve()
+            command = [
+                "docker", "run", "--rm", "--name", container_name, "--network", "none",
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
+                "-e", "HOME=/tmp", "-v", f"{source}:/repo:ro",
+                "-v", f"{report_dir}:/reports:rw", "-w", "/repo",
+                IMAGE, mode, ".", "--redact=100", "--exit-code=10",
+                "--report-format=json", "--report-path=/reports/findings.json",
+            ]
+            if mode == "git":
+                command.append("--log-opts=--all")
+            result = subprocess.run(command, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=SCAN_TIMEOUT)
             if result.returncode not in (0, 10):
                 raise ValueError("Scanner execution failed")
-            output = result.stdout.decode(errors="replace").strip()
-            data = [] if output in ("", "null") else json.loads(output)
+            data = json.loads(report_file.read_text())
+            if data is None and result.returncode == 0:
+                data = []
             if (
                 not isinstance(data, list)
                 or not all(isinstance(item, dict) for item in data)
@@ -346,7 +323,9 @@ def scan(mode, label, scope, prepare=None):
             report = {
                 "status": status,
                 "scope": scope,
+                "scannerImage": IMAGE,
                 "scannerVersion": VERSION,
+                "exitCode": result.returncode,
                 "totalIssues": len(findings),
                 "findings": findings,
             }
@@ -354,6 +333,11 @@ def scan(mode, label, scope, prepare=None):
                 report["reason"] = SHALLOW_HELP
             return report, partial
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                try:
+                    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=30)
+                except (OSError, subprocess.SubprocessError):
+                    pass
             stderr = result.stderr if result is not None else getattr(exc, "stderr", None)
             text = (stderr or b"").decode(errors="replace") + " " + str(exc)
             report_problem = (
@@ -366,25 +350,22 @@ def scan(mode, label, scope, prepare=None):
                 if report_problem else None
             )
             code = result.returncode if result is not None else getattr(exc, "returncode", None)
-            show_debug(label, command, result, exc)
             record = diagnostic("gitleaks", "Gitleaks " + label, code, text, fallback)
             return {
                 **record,
                 "scope": scope,
+                "scannerImage": IMAGE,
                 "scannerVersion": VERSION,
                 "findings": [],
                 "reason": record["errorMessage"],
             }, True
 
 
-VERSION = tool_version()
 reports = {}
 incomplete = False
 
 # Scratch space inside the workspace (not /tmp); removed when the scans end.
-WORK = Path(".gitleaks-tmp").resolve()
-shutil.rmtree(WORK, ignore_errors=True)
-WORK.mkdir(mode=0o700)
+WORK = Path(tempfile.mkdtemp(prefix="gitleaks-", dir=str(Path(os.environ["WORKSPACE"]).parent)))
 
 try:
     for label, mode, scope, prepare in (
